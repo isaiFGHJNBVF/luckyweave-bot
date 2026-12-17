@@ -65,41 +65,51 @@ intents.guilds = True
 bot = commands.Bot(command_prefix="!", intents=intents, status=discord.Status.dnd)
 activity_data = load_data()
 
+# Mutex lock to prevent multiple simultaneous connection attempts
+vc_lock = asyncio.Lock()
 
-# Voice Channel Persistent Join Helper
+
+# --- 24/7 Voice Keep-Alive Helper ---
 async def join_target_vc():
-    """Forces the bot to join or move back into the designated voice channel."""
-    guild = bot.get_guild(GUILD_ID)
-    if not guild:
-        return
+    """Thread-safe joiner that prevents instant disconnection and auto-heals."""
+    async with vc_lock:
+        guild = bot.get_guild(GUILD_ID)
+        if not guild:
+            return
 
-    vc_channel = guild.get_channel(VOICE_CHANNEL_ID)
-    if not vc_channel or not isinstance(vc_channel, discord.VoiceChannel):
-        print(f"[VC Warning] Voice channel {VOICE_CHANNEL_ID} not found or invalid.")
-        return
+        vc_channel = guild.get_channel(VOICE_CHANNEL_ID)
+        if not vc_channel or not isinstance(vc_channel, discord.VoiceChannel):
+            print(f"[VC Warning] Voice channel {VOICE_CHANNEL_ID} not found.")
+            return
 
-    vc = guild.voice_client
+        vc = guild.voice_client
 
-    try:
-        if vc is None:
-            # Not in any channel, connect directly
-            await vc_channel.connect(reconnect=True, timeout=15.0, self_mute=True, self_deaf=False)
-            print(f"[VC] Connected to {vc_channel.name} ({vc_channel.id})")
-        elif not vc.is_connected():
-            # Voice client exists but is disconnected/stale
-            try:
-                await vc.disconnect(force=True)
-            except Exception:
-                pass
-            await asyncio.sleep(1)
-            await vc_channel.connect(reconnect=True, timeout=15.0, self_mute=True, self_deaf=False)
-            print(f"[VC] Reconnected to {vc_channel.name} ({vc_channel.id})")
-        elif vc.channel.id != VOICE_CHANNEL_ID:
-            # In a different VC (e.g. dragged by a user/admin), move back
-            await vc.move_to(vc_channel)
-            print(f"[VC] Moved back to {vc_channel.name} ({vc_channel.id})")
-    except Exception as e:
-        print(f"[VC Error] Failed connecting to voice: {e}")
+        try:
+            # 1. Bot is already in the correct channel and connected
+            if vc is not None and vc.is_connected():
+                if vc.channel.id != VOICE_CHANNEL_ID:
+                    print(f"[VC] Moved to wrong channel. Moving back to {vc_channel.name}...")
+                    await vc.move_to(vc_channel)
+                return
+
+            # 2. If client exists but is disconnected or in bad state, clean up first
+            if vc is not None:
+                print("[VC] Cleaning up stale voice client...")
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:
+                    pass
+                await asyncio.sleep(2)
+
+            # 3. Connect cleanly without self_deaf (some hosts drop self_deaf immediately)
+            print(f"[VC] Connecting to voice channel {vc_channel.name}...")
+            await vc_channel.connect(reconnect=True, timeout=20.0, self_deaf=False)
+            print(f"[VC] Successfully connected and holding {vc_channel.name}!")
+
+        except discord.ClientException as e:
+            print(f"[VC ClientException]: {e}")
+        except Exception as e:
+            print(f"[VC Error]: {e}")
 
 
 def is_owner_check():
@@ -283,10 +293,15 @@ class DirectAnnounceModal(discord.ui.Modal, title="DM Server Announcement"):
 
 
 # --- Background Tasks ---
-@tasks.loop(seconds=10)
+@tasks.loop(seconds=20)
 async def ensure_voice_connected():
-    """Periodic watchdog to ensure voice connection is maintained."""
-    await join_target_vc()
+    """Watchdog checking every 20 seconds to guarantee presence."""
+    guild = bot.get_guild(GUILD_ID)
+    if not guild:
+        return
+    vc = guild.voice_client
+    if vc is None or not vc.is_connected() or vc.channel.id != VOICE_CHANNEL_ID:
+        await join_target_vc()
 
 
 @tasks.loop(time=datetime.time(hour=0, minute=0, tzinfo=datetime.timezone.utc))
@@ -325,25 +340,25 @@ async def weekly_activity_reset():
     save_data(activity_data)
 
 
-# --- Voice State Listener for Instant Rejoining & Anti-Drag ---
+# --- Voice State Listener for Instant Rejoin and Anti-Drag ---
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    """Triggers instantly if the bot itself is disconnected or dragged."""
     if member.id != bot.user.id:
         return
 
-    # If disconnected or moved to another channel
+    # If the bot was disconnected, kicked, or dragged to another VC
     if after.channel is None or after.channel.id != VOICE_CHANNEL_ID:
-        await asyncio.sleep(1)  # Brief pause for Discord to settle the state
+        print("[VC Event] Bot left or was moved from target VC. Re-joining...")
+        await asyncio.sleep(2)  # Give Discord gateway time to finalize state
         await join_target_vc()
 
 
-# --- Events ---
+# --- Ready & Lifecycle Events ---
 @bot.event
 async def on_ready():
     await bot.change_presence(
         status=discord.Status.dnd,
-        activity=discord.Activity(type=discord.ActivityType.watching, name="discord.gg/luckyweave 🍀"),
+        activity=discord.Activity(type=discord.ActivityType.watching, name="discord.gg/owoplace 🍀"),
     )
 
     # Check and leave unauthorized servers
@@ -351,7 +366,8 @@ async def on_ready():
         if guild.id != GUILD_ID:
             await guild.leave()
 
-    # Join VC immediately
+    # Wait a few seconds for Discord Gateway to be fully initialized before joining voice
+    await asyncio.sleep(3)
     await join_target_vc()
 
     if not ensure_voice_connected.is_running():
@@ -360,7 +376,6 @@ async def on_ready():
     if not weekly_activity_reset.is_running():
         weekly_activity_reset.start()
 
-    # Sync slash commands with the server
     guild_obj = discord.Object(id=GUILD_ID)
     bot.tree.copy_global_to(guild=guild_obj)
     await bot.tree.sync(guild=guild_obj)
@@ -395,7 +410,6 @@ async def on_message(message: discord.Message):
 
 
 # --- Slash Commands ---
-
 @bot.tree.command(name="announce", description="Send an announcement via DM to all members (Owners only)")
 @is_owner_check()
 async def announce(interaction: discord.Interaction):
